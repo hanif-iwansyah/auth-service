@@ -6,15 +6,17 @@ import org.springframework.stereotype.Service;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 
 @Service
 public class TotpService {
 
     private static final String HMAC_ALGORITHM = "HmacSHA1";
     private static final int DIGITS = 6;
-    private static final int STEP_SECONDS = 30;
+    private static final int TIME_STEP_SECONDS = 30;
     private static final int SECRET_BYTE_LENGTH = 20; // 160 bits
 
     private final CryptoService cryptoService;
@@ -30,15 +32,11 @@ public class TotpService {
         return base32Encode(secretBytes);
     }
 
-    public String getOtpauthUri(String email, String secret, String issuer) {
+    public String getOtpauthUri(String email, String secret) {
+        String issuer = "AuthService";
+        String encodedEmail = email != null ? email.replace(":", "").replace("@", "%40") : "user";
         return String.format("otpauth://totp/%s:%s?secret=%s&issuer=%s&algorithm=SHA1&digits=%d&period=%d",
-                urlEncode(issuer),
-                urlEncode(email),
-                secret,
-                urlEncode(issuer),
-                DIGITS,
-                STEP_SECONDS
-        );
+                issuer, encodedEmail, secret, issuer, DIGITS, TIME_STEP_SECONDS);
     }
 
     public boolean verifyTotp(String encryptedSecret, String code, Long lastStep) {
@@ -49,19 +47,19 @@ public class TotpService {
         String secretBase32 = cryptoService.decrypt(encryptedSecret);
         byte[] secretBytes = base32Decode(secretBase32);
 
-        Instant now = Instant.now(clock);
-        long currentStep = now.getEpochSecond() / STEP_SECONDS;
+        long currentTimestamp = Instant.now(clock).getEpochSecond();
+        long currentStep = currentTimestamp / TIME_STEP_SECONDS;
 
-        long minStep = currentStep - 1;
-        long maxStep = currentStep + 1;
+        // RFC 6238: accept previous, current, and next step (step-1, step, step+1)
+        long[] stepsToTest = {currentStep - 1, currentStep, currentStep + 1};
 
-        for (long step = minStep; step <= maxStep; step++) {
+        for (long step : stepsToTest) {
             if (lastStep != null && step <= lastStep) {
-                continue;
+                continue; // Replay protection: code step must be strictly greater than mfa_last_step
             }
 
-            String computedOtp = generateTotpForStep(secretBytes, step);
-            if (computedOtp.equals(code) || cryptoService.constantTimeEquals(computedOtp, code)) {
+            String generatedCode = generateTotpCode(secretBytes, step);
+            if (cryptoService.constantTimeEquals(generatedCode, code)) {
                 return true;
             }
         }
@@ -69,105 +67,97 @@ public class TotpService {
         return false;
     }
 
-    public Long getCurrentStep() {
-        Instant now = Instant.now(clock);
-        return now.getEpochSecond() / STEP_SECONDS;
-    }
+    public Long getMatchingStep(String encryptedSecret, String code) {
+        if (encryptedSecret == null || code == null || code.length() != DIGITS) {
+            return null;
+        }
 
-    public String generateTotpForTesting(String secretBase32, Instant instant) {
+        String secretBase32 = cryptoService.decrypt(encryptedSecret);
         byte[] secretBytes = base32Decode(secretBase32);
-        long step = instant.getEpochSecond() / STEP_SECONDS;
-        return generateTotpForStep(secretBytes, step);
+
+        long currentTimestamp = Instant.now(clock).getEpochSecond();
+        long currentStep = currentTimestamp / TIME_STEP_SECONDS;
+
+        long[] stepsToTest = {currentStep - 1, currentStep, currentStep + 1};
+
+        for (long step : stepsToTest) {
+            String generatedCode = generateTotpCode(secretBytes, step);
+            if (cryptoService.constantTimeEquals(generatedCode, code)) {
+                return step;
+            }
+        }
+
+        return null;
     }
 
-    private String generateTotpForStep(byte[] secretBytes, long step) {
+    public List<String> generateRecoveryCodes() {
+        List<String> codes = new java.util.ArrayList<>(10);
+        for (int i = 0; i < 10; i++) {
+            codes.add(cryptoService.generateRandomBase64Url(7).substring(0, 10));
+        }
+        return codes;
+    }
+
+    private String generateTotpCode(byte[] secret, long step) {
         try {
             byte[] data = ByteBuffer.allocate(8).putLong(step).array();
-
+            SecretKeySpec signKey = new SecretKeySpec(secret, HMAC_ALGORITHM);
             Mac mac = Mac.getInstance(HMAC_ALGORITHM);
-            mac.init(new SecretKeySpec(secretBytes, HMAC_ALGORITHM));
+            mac.init(signKey);
             byte[] hash = mac.doFinal(data);
 
             int offset = hash[hash.length - 1] & 0x0f;
-            int binary =
-                    ((hash[offset] & 0x7f) << 24) |
-                            ((hash[offset + 1] & 0xff) << 16) |
-                            ((hash[offset + 2] & 0xff) << 8) |
-                            (hash[offset + 3] & 0xff);
+            int binary = ((hash[offset] & 0x7f) << 24) |
+                    ((hash[offset + 1] & 0xff) << 16) |
+                    ((hash[offset + 2] & 0xff) << 8) |
+                    (hash[offset + 3] & 0xff);
 
             int otp = binary % (int) Math.pow(10, DIGITS);
             return String.format("%0" + DIGITS + "d", otp);
-        } catch (Exception e) {
+        } catch (GeneralSecurityException e) {
             throw new RuntimeException("Failed to generate TOTP code", e);
         }
     }
 
     private String base32Encode(byte[] data) {
-        final char[] digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".toCharArray();
-        if (data == null || data.length == 0) {
-            return "";
-        }
-
+        final char[] alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".toCharArray();
         StringBuilder out = new StringBuilder((data.length * 8 + 4) / 5);
         int buffer = 0;
         int bitsLeft = 0;
-
         for (byte b : data) {
             buffer = (buffer << 8) | (b & 0xff);
             bitsLeft += 8;
             while (bitsLeft >= 5) {
-                out.append(digits[(buffer >> (bitsLeft - 5)) & 0x1f]);
+                out.append(alphabet[(buffer >>> (bitsLeft - 5)) & 31]);
                 bitsLeft -= 5;
             }
         }
-
         if (bitsLeft > 0) {
-            out.append(digits[(buffer << (5 - bitsLeft)) & 0x1f]);
+            out.append(alphabet[(buffer << (5 - bitsLeft)) & 31]);
         }
-
         return out.toString();
     }
 
     private byte[] base32Decode(String base32) {
-        if (base32 == null || base32.isEmpty()) {
-            return new byte[0];
-        }
-
-        String cleanInput = base32.toUpperCase().replaceAll("[^A-Z2-7]", "");
-        int outputLength = cleanInput.length() * 5 / 8;
-        byte[] output = new byte[outputLength];
-
+        final String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        String cleanInput = base32.toUpperCase().replaceAll("=", "");
+        int outLength = cleanInput.length() * 5 / 8;
+        byte[] out = new byte[outLength];
         int buffer = 0;
         int bitsLeft = 0;
         int index = 0;
-
         for (char c : cleanInput.toCharArray()) {
-            int val;
-            if (c >= 'A' && c <= 'Z') {
-                val = c - 'A';
-            } else if (c >= '2' && c <= '7') {
-                val = c - '2' + 26;
-            } else {
-                continue;
+            int val = alphabet.indexOf(c);
+            if (val < 0) {
+                throw new IllegalArgumentException("Invalid Base32 character: " + c);
             }
-
             buffer = (buffer << 5) | val;
             bitsLeft += 5;
-
             if (bitsLeft >= 8) {
-                output[index++] = (byte) ((buffer >> (bitsLeft - 8)) & 0xff);
+                out[index++] = (byte) (buffer >>> (bitsLeft - 8));
                 bitsLeft -= 8;
             }
         }
-
-        return output;
-    }
-
-    private String urlEncode(String value) {
-        try {
-            return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return value;
-        }
+        return out;
     }
 }
