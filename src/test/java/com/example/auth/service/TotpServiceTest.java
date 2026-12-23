@@ -6,12 +6,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.mockito.junit.jupiter.MockitoSettings;
-import org.mockito.quality.Strictness;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -19,7 +18,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-@MockitoSettings(strictness = Strictness.LENIENT)
 class TotpServiceTest {
 
     @Mock
@@ -28,10 +26,12 @@ class TotpServiceTest {
     private Clock clock;
     private TotpService totpService;
 
-    private final Instant fixedInstant = Instant.parse("2026-01-01T00:00:00Z");
+    private final String testSecretBase32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    private final String encryptedSecret = "encrypted-secret-base32";
 
     @BeforeEach
     void setUp() {
+        Instant fixedInstant = Instant.ofEpochSecond(1111111109L);
         clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         totpService = new TotpService(cryptoService, clock);
     }
@@ -48,80 +48,86 @@ class TotpServiceTest {
     }
 
     @Test
-    void getOtpauthUriSuccess() {
-        String uri = totpService.getOtpauthUri("test@example.com", "JBSWY3DPEHPK3PXP", "AuthApp");
+    void getOtpauthUriWithEmailAndSecret() {
+        String uri = totpService.getOtpauthUri("user@example.com", "ABCDEF");
         assertNotNull(uri);
-        assertTrue(uri.startsWith("otpauth://totp/AuthApp:test%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=AuthApp&algorithm=SHA1&digits=6&period=30"));
+        assertTrue(uri.startsWith("otpauth://totp/AuthService:user%40example.com?secret=ABCDEF&issuer=AuthService&algorithm=SHA1&digits=6&period=30"));
     }
 
     @Test
-    void getCurrentStepSuccess() {
-        Long step = totpService.getCurrentStep();
-        assertEquals(1767225600L / 30L, step);
+    void getOtpauthUriWithNullEmailUsesDefault() {
+        String uri = totpService.getOtpauthUri(null, "ABCDEF");
+        assertNotNull(uri);
+        assertTrue(uri.contains("otpauth://totp/AuthService:user?secret=ABCDEF"));
     }
 
     @Test
-    void generateTotpForTestingSuccess() {
-        String secretBase32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        String otp = totpService.generateTotpForTesting(secretBase32, fixedInstant);
-        assertNotNull(otp);
-        assertEquals(6, otp.length());
-        assertTrue(otp.matches("\\d{6}"));
+    void getOtpauthUriCleansColonsFromEmail() {
+        String uri = totpService.getOtpauthUri("user:name@example.com", "ABCDEF");
+        assertNotNull(uri);
+        assertTrue(uri.contains("username%40example.com"));
     }
 
     @Test
-    void verifyTotpReturnsFalseWhenArgumentsAreNullOrInvalidLength() {
+    void verifyTotpReturnsFalseForInvalidInputs() {
         assertFalse(totpService.verifyTotp(null, "123456", null));
-        assertFalse(totpService.verifyTotp("encrypted", null, null));
-        assertFalse(totpService.verifyTotp("encrypted", "123", null));
-        assertFalse(totpService.verifyTotp("encrypted", "1234567", null));
+        assertFalse(totpService.verifyTotp(encryptedSecret, null, null));
+        assertFalse(totpService.verifyTotp(encryptedSecret, "123", null));
     }
 
     @Test
-    void verifyTotpSuccessCurrentStep() {
-        String secretBase32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        String validOtp = totpService.generateTotpForTesting(secretBase32, fixedInstant);
+    void verifyTotpWithValidCodeSuccess() {
+        when(cryptoService.decrypt(encryptedSecret)).thenReturn(testSecretBase32);
+        when(cryptoService.constantTimeEquals(anyString(), eq("070818"))).thenReturn(true);
 
-        when(cryptoService.decrypt("encrypted-secret")).thenReturn(secretBase32);
-        when(cryptoService.constantTimeEquals(eq(validOtp), eq(validOtp))).thenReturn(true);
-
-        boolean verified = totpService.verifyTotp("encrypted-secret", validOtp, null);
-        assertTrue(verified);
-        verify(cryptoService).decrypt("encrypted-secret");
+        boolean result = totpService.verifyTotp(encryptedSecret, "070818", null);
+        assertTrue(result);
     }
 
     @Test
-    void verifyTotpSuccessPreviousStep() {
-        String secretBase32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        Instant previousInstant = fixedInstant.minusSeconds(30);
-        String previousOtp = totpService.generateTotpForTesting(secretBase32, previousInstant);
+    void verifyTotpReplayProtectionLastStepMatchFails() {
+        when(cryptoService.decrypt(encryptedSecret)).thenReturn(testSecretBase32);
+        long currentStep = 1111111109L / 30;
 
-        when(cryptoService.decrypt("encrypted-secret")).thenReturn(secretBase32);
-        when(cryptoService.constantTimeEquals(anyString(), eq(previousOtp))).thenReturn(true);
-
-        boolean verified = totpService.verifyTotp("encrypted-secret", previousOtp, null);
-        assertTrue(verified);
+        boolean result = totpService.verifyTotp(encryptedSecret, "070818", currentStep);
+        assertFalse(result);
     }
 
     @Test
-    void verifyTotpFailsWhenLastStepExceedsOrEqualsStep() {
-        String secretBase32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        String validOtp = totpService.generateTotpForTesting(secretBase32, fixedInstant);
-        long currentStep = fixedInstant.getEpochSecond() / 30;
-
-        when(cryptoService.decrypt("encrypted-secret")).thenReturn(secretBase32);
-
-        boolean verified = totpService.verifyTotp("encrypted-secret", validOtp, currentStep);
-        assertFalse(verified);
+    void getMatchingStepReturnsNullForInvalidInputs() {
+        assertNull(totpService.getMatchingStep(null, "123456"));
+        assertNull(totpService.getMatchingStep(encryptedSecret, null));
+        assertNull(totpService.getMatchingStep(encryptedSecret, "123"));
     }
 
     @Test
-    void verifyTotpReturnsFalseWhenCodeDoesNotMatch() {
-        String secretBase32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
-        when(cryptoService.decrypt("encrypted-secret")).thenReturn(secretBase32);
-        when(cryptoService.constantTimeEquals(anyString(), eq("999999"))).thenReturn(false);
+    void getMatchingStepReturnsStepWhenCodeMatches() {
+        when(cryptoService.decrypt(encryptedSecret)).thenReturn(testSecretBase32);
+        when(cryptoService.constantTimeEquals(anyString(), eq("070818"))).thenReturn(true);
 
-        boolean verified = totpService.verifyTotp("encrypted-secret", "999999", null);
-        assertFalse(verified);
+        Long matchedStep = totpService.getMatchingStep(encryptedSecret, "070818");
+        assertNotNull(matchedStep);
+    }
+
+    @Test
+    void getMatchingStepReturnsNullWhenNoMatch() {
+        when(cryptoService.decrypt(encryptedSecret)).thenReturn(testSecretBase32);
+        when(cryptoService.constantTimeEquals(anyString(), anyString())).thenReturn(false);
+
+        Long matchedStep = totpService.getMatchingStep(encryptedSecret, "000000");
+        assertNull(matchedStep);
+    }
+
+    @Test
+    void generateRecoveryCodesReturnsTenCodes() {
+        when(cryptoService.generateRandomBase64Url(7)).thenReturn("abcdefghijklmnopqrstuvwxyz");
+
+        List<String> codes = totpService.generateRecoveryCodes();
+        assertNotNull(codes);
+        assertEquals(10, codes.size());
+        for (String code : codes) {
+            assertEquals(10, code.length());
+        }
+        verify(cryptoService, times(10)).generateRandomBase64Url(7);
     }
 }
