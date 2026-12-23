@@ -1,0 +1,56 @@
+spring:
+  application:
+    name: auth-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/auth_db}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+    driver-class-name: org.postgresql.Driver
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key
+-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
+server:
+  port: ${PORT:8080}
+  forward-headers-strategy: framework
+  servlet:
+    session:
+      cookie:
+        secure: true
+        http-only: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,liveness,readiness
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+auth:
+  issuer: ${AUTH_ISSUER:https://auth.example.com}
+  audience: ${AUTH_AUDIENCE:https://api.example.com}
+  access-token-lifetime-minutes: 10
+  refresh-token-absolute-lifetime-days: 30
+  refresh-token-idle-lifetime-days: 7
+  key-encryption-secret: ${AUTH_KEY_ENCRYPTION_SECRET:}
+  bootstrap-admin-email: ${AUTH_BOOTSTRAP_ADMIN_EMAIL:}
+  bootstrap-admin-password: ${AUTH_BOOTSTRAP_ADMIN_PASSWORD:}
+  cors:
+    allowed-origins: ${AUTH_CORS_ALLOWED_ORIGINS:http://localhost:3000}
+  kafka:
+    events-topic: ${AUTH_EVENTS_TOPIC:auth.events.v1}
+    notifications-topic: ${AUTH_NOTIFICATIONS_TOPIC:auth.notifications.v1}
