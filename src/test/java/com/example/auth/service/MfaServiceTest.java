@@ -3,8 +3,8 @@ package com.example.auth.service;
 import com.example.auth.domain.Enums;
 import com.example.auth.domain.MfaRecoveryCode;
 import com.example.auth.domain.User;
-import com.example.auth.exception.ApiException;
 import com.example.auth.infra.CryptoService;
+import com.example.auth.infra.RedisService;
 import com.example.auth.repository.MfaRecoveryCodeRepository;
 import com.example.auth.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,25 +13,20 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.mockito.junit.jupiter.MockitoSettings;
-import org.mockito.quality.Strictness;
-import org.springframework.http.HttpStatus;
+import org.springframework.security.crypto.argon2.Argon2PasswordEncoder;
 
-import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
-@MockitoSettings(strictness = Strictness.LENIENT)
 class MfaServiceTest {
 
     @Mock
@@ -46,267 +41,402 @@ class MfaServiceTest {
     @Mock
     private CryptoService cryptoService;
 
-    private Clock clock;
-    private MfaService mfaService;
+    @Mock
+    private RedisService redisService;
 
-    private final UUID userId = UUID.randomUUID();
-    private final Instant fixedInstant = Instant.parse("2026-01-01T12:00:00Z");
+    private MfaService mfaService;
 
     @BeforeEach
     void setUp() {
-        clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         mfaService = new MfaService(
                 userRepository,
                 mfaRecoveryCodeRepository,
                 totpService,
                 cryptoService,
-                clock
+                redisService
         );
     }
 
     @Test
     void enrollSuccess() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(false);
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-        when(totpService.generateNewSecret()).thenReturn("SECRETPLAIN123");
-        when(cryptoService.encrypt("SECRETPLAIN123")).thenReturn("ENCRYPTEDSECRET");
-        when(totpService.getOtpauthUri("test@example.com", "SECRETPLAIN123", "AuthIssuer"))
-                .thenReturn("otpauth://totp/...");
+        when(totpService.generateNewSecret()).thenReturn("JBSWY3DPEHPK3PXP");
+        when(cryptoService.encrypt("JBSWY3DPEHPK3PXP")).thenReturn("encrypted-secret");
+        when(totpService.getOtpauthUri("test@example.com", "JBSWY3DPEHPK3PXP"))
+                .thenReturn("otpauth://totp/AuthService:test@example.com?secret=JBSWY3DPEHPK3PXP");
 
-        MfaService.EnrollmentResult result = mfaService.enroll(userId, "AuthIssuer");
+        MfaService.EnrollResult result = mfaService.enroll(user);
 
         assertNotNull(result);
-        assertEquals("SECRETPLAIN123", result.secret());
-        assertEquals("otpauth://totp/...", result.otpauthUri());
-        assertEquals("ENCRYPTEDSECRET", user.getMfaSecretEnc());
+        assertEquals("JBSWY3DPEHPK3PXP", result.secret());
+        assertEquals("otpauth://totp/AuthService:test@example.com?secret=JBSWY3DPEHPK3PXP", result.otpauthUri());
+        assertFalse(user.isMfaEnabled());
+        assertEquals("encrypted-secret", user.getMfaSecretEnc());
         verify(userRepository).save(user);
     }
 
     @Test
-    void enrollUserNotFoundThrowsNotFound() {
-        when(userRepository.findById(userId)).thenReturn(Optional.empty());
-
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.enroll(userId, "AuthIssuer"));
-        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
-        assertEquals("USER_NOT_FOUND", ex.getCode());
-    }
-
-    @Test
-    void enrollAlreadyEnabledThrowsConflict() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void enrollAlreadyEnabledThrowsException() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(true);
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.enroll(userId, "AuthIssuer"));
-        assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, () -> mfaService.enroll(user));
+        assertEquals("MFA is already enabled", ex.getMessage());
         assertEquals("MFA_ALREADY_ENABLED", ex.getCode());
+        verify(userRepository, never()).save(any());
     }
 
     @Test
     void confirmEnrollmentSuccess() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(false);
-        user.setMfaSecretEnc("ENCRYPTEDSECRET");
-        user.setMfaLastStep(100L);
+        user.setMfaSecretEnc("encrypted-secret");
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-        when(totpService.verifyTotp("ENCRYPTEDSECRET", "123456", 100L)).thenReturn(true);
-        when(totpService.getCurrentStep()).thenReturn(200L);
-        when(cryptoService.secureRandomBytes(10)).thenReturn(new byte[10]);
-        when(cryptoService.sha256Hex(anyString())).thenReturn("code-hash-hex");
+        when(totpService.getMatchingStep("encrypted-secret", "123456")).thenReturn(123456L);
+        when(totpService.generateRecoveryCodes()).thenReturn(List.of("code1", "code2"));
+        when(cryptoService.sha256Hex(anyString())).thenReturn("hash-recovery-code");
 
-        List<String> recoveryCodes = mfaService.confirmEnrollment(userId, "123456");
+        List<String> recoveryCodes = mfaService.confirmEnrollment(user, "123456");
 
         assertNotNull(recoveryCodes);
-        assertEquals(10, recoveryCodes.size());
+        assertEquals(2, recoveryCodes.size());
         assertTrue(user.isMfaEnabled());
-        assertEquals(200L, user.getMfaLastStep());
-
-        verify(mfaRecoveryCodeRepository).deleteAllByUserId(userId);
-        verify(mfaRecoveryCodeRepository).saveAll(any());
+        assertEquals(123456L, user.getMfaLastStep());
         verify(userRepository).save(user);
+        verify(mfaRecoveryCodeRepository).deleteAllByUserId(userId);
+        verify(mfaRecoveryCodeRepository, times(2)).save(any(MfaRecoveryCode.class));
     }
 
     @Test
-    void confirmEnrollmentUserNotFoundThrowsNotFound() {
-        when(userRepository.findById(userId)).thenReturn(Optional.empty());
-
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.confirmEnrollment(userId, "123456"));
-        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
-        assertEquals("USER_NOT_FOUND", ex.getCode());
-    }
-
-    @Test
-    void confirmEnrollmentAlreadyEnabledThrowsConflict() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void confirmEnrollmentAlreadyEnabledThrowsException() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(true);
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.confirmEnrollment(userId, "123456"));
-        assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, () -> mfaService.confirmEnrollment(user, "123456"));
+        assertEquals("MFA is already enabled", ex.getMessage());
         assertEquals("MFA_ALREADY_ENABLED", ex.getCode());
     }
 
     @Test
-    void confirmEnrollmentNotInitiatedThrowsBadRequest() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void confirmEnrollmentNotInitiatedSecretNullThrowsException() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(false);
         user.setMfaSecretEnc(null);
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.confirmEnrollment(userId, "123456"));
-        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, () -> mfaService.confirmEnrollment(user, "123456"));
+        assertEquals("MFA enrollment not initiated", ex.getMessage());
         assertEquals("INVALID_MFA_CODE", ex.getCode());
     }
 
     @Test
-    void confirmEnrollmentInvalidTotpThrowsBadRequest() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void confirmEnrollmentInvalidCodeThrowsException() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(false);
-        user.setMfaSecretEnc("ENCRYPTEDSECRET");
+        user.setMfaSecretEnc("encrypted-secret");
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-        when(totpService.verifyTotp("ENCRYPTEDSECRET", "wrong", null)).thenReturn(false);
+        when(totpService.getMatchingStep("encrypted-secret", "wrong")).thenReturn(null);
 
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.confirmEnrollment(userId, "wrong"));
-        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, () -> mfaService.confirmEnrollment(user, "wrong"));
+        assertEquals("Invalid MFA code", ex.getMessage());
         assertEquals("INVALID_MFA_CODE", ex.getCode());
     }
 
     @Test
-    void verifyMfaCodeOrRecoveryCodeDisabledUserDoesNothing() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void disableMfaSuccess() {
+        UUID userId = UUID.randomUUID();
+        org.springframework.security.crypto.password.PasswordEncoder encoder =
+                new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
+        String rawPassword = "Password123!";
+        String passwordHash = encoder.encode(rawPassword);
+
+        User user = new User(userId, "test@example.com", passwordHash, "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
+        user.setMfaEnabled(true);
+        user.setMfaSecretEnc("encrypted-secret");
+        user.setMfaLastStep(100L);
+
+        when(totpService.getMatchingStep(anyString(), eq("123456"))).thenReturn(200L);
+
+        assertDoesNotThrow(() -> mfaService.disableMfa(user, rawPassword, "123456"));
+
+        assertFalse(user.isMfaEnabled());
+        assertNull(user.getMfaSecretEnc());
+        assertNull(user.getMfaLastStep());
+        verify(userRepository, atLeastOnce()).save(user);
+        verify(mfaRecoveryCodeRepository).deleteAllByUserId(userId);
+    }
+
+    @Test
+    void disableMfaNotEnabledThrowsException() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(false);
 
-        assertDoesNotThrow(() -> mfaService.verifyMfaCodeOrRecoveryCode(user, "any"));
-        verifyNoInteractions(totpService, cryptoService, mfaRecoveryCodeRepository);
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.disableMfa(user, "password", "123456"));
+        assertEquals("MFA is not enabled", ex.getMessage());
+        assertEquals("INVALID_CREDENTIALS", ex.getCode());
     }
 
     @Test
-    void verifyMfaCodeOrRecoveryCodeNullOrBlankCodeThrowsUnauthorized() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void disableMfaInvalidPasswordThrowsException() {
+        UUID userId = UUID.randomUUID();
+        org.springframework.security.crypto.password.PasswordEncoder encoder =
+                new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
+        String passwordHash = encoder.encode("Password123!");
+
+        User user = new User(userId, "test@example.com", passwordHash, "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(true);
 
-        ApiException ex1 = assertThrows(ApiException.class, () -> mfaService.verifyMfaCodeOrRecoveryCode(user, null));
-        assertEquals(HttpStatus.UNAUTHORIZED, ex1.getStatus());
-        assertEquals("INVALID_MFA_CODE", ex1.getCode());
-
-        ApiException ex2 = assertThrows(ApiException.class, () -> mfaService.verifyMfaCodeOrRecoveryCode(user, "   "));
-        assertEquals(HttpStatus.UNAUTHORIZED, ex2.getStatus());
-        assertEquals("INVALID_MFA_CODE", ex2.getCode());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.disableMfa(user, "WrongPassword", "123456"));
+        assertEquals("Invalid credentials", ex.getMessage());
+        assertEquals("INVALID_CREDENTIALS", ex.getCode());
     }
 
     @Test
-    void verifyMfaCodeOrRecoveryCodeValidTotpSuccess() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void disableMfaInvalidTotpCodeThrowsException() {
+        UUID userId = UUID.randomUUID();
+        org.springframework.security.crypto.password.PasswordEncoder encoder =
+                new Argon2PasswordEncoder(16, 32, 1, 19456, 2);
+        String rawPassword = "Password123!";
+        String passwordHash = encoder.encode(rawPassword);
+
+        User user = new User(userId, "test@example.com", passwordHash, "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(true);
-        user.setMfaSecretEnc("ENC");
-        user.setMfaLastStep(10L);
+        user.setMfaSecretEnc("encrypted-secret");
 
-        when(totpService.verifyTotp("ENC", "123456", 10L)).thenReturn(true);
-        when(totpService.getCurrentStep()).thenReturn(11L);
+        lenient().when(totpService.getMatchingStep(anyString(), eq("wrong"))).thenReturn(null);
+        lenient().when(cryptoService.sha256Hex("wrong")).thenReturn("hash-wrong");
+        when(mfaRecoveryCodeRepository.findByUserIdAndCodeHash(userId, "hash-wrong")).thenReturn(Optional.empty());
 
-        assertDoesNotThrow(() -> mfaService.verifyMfaCodeOrRecoveryCode(user, "123456"));
-        assertEquals(11L, user.getMfaLastStep());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.disableMfa(user, rawPassword, "wrong"));
+        assertEquals("Invalid MFA code", ex.getMessage());
+        assertEquals("INVALID_MFA_CODE", ex.getCode());
+    }
+
+    @Test
+    void verifyTotpOrRecoveryCodeWithValidTotpSuccess() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
+        user.setMfaEnabled(true);
+        user.setMfaSecretEnc("encrypted-secret");
+        user.setMfaLastStep(100L);
+
+        when(totpService.getMatchingStep("encrypted-secret", "123456")).thenReturn(150L);
+
+        boolean verified = mfaService.verifyTotpOrRecoveryCode(user, "123456");
+
+        assertTrue(verified);
+        assertEquals(150L, user.getMfaLastStep());
         verify(userRepository).save(user);
     }
 
     @Test
-    void verifyMfaCodeOrRecoveryCodeValidRecoveryCodeSuccess() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
+    void verifyTotpOrRecoveryCodeReplayProtectionFails() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         user.setMfaEnabled(true);
-        user.setMfaSecretEnc("ENC");
+        user.setMfaSecretEnc("encrypted-secret");
+        user.setMfaLastStep(150L);
 
-        when(cryptoService.sha256Hex("RECOVERYCODE")).thenReturn("rec-hash");
+        when(totpService.getMatchingStep("encrypted-secret", "123456")).thenReturn(150L);
 
-        MfaRecoveryCode recoveryCode = new MfaRecoveryCode(UUID.randomUUID(), user, "rec-hash");
+        boolean verified = mfaService.verifyTotpOrRecoveryCode(user, "123456");
+
+        assertFalse(verified);
+        verify(userRepository, never()).save(user);
+    }
+
+    @Test
+    void verifyTotpOrRecoveryCodeWithValidRecoveryCodeSuccess() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
+        user.setMfaSecretEnc("encrypted-secret");
+
+        lenient().when(totpService.getMatchingStep(anyString(), anyString())).thenReturn(null);
+        when(cryptoService.sha256Hex("recoverycode")).thenReturn("hash-code");
+
+        MfaRecoveryCode recoveryCode = new MfaRecoveryCode(UUID.randomUUID(), user, "hash-code");
         recoveryCode.setUsedAt(null);
 
-        when(mfaRecoveryCodeRepository.findByUserIdAndCodeHash(userId, "rec-hash"))
-                .thenReturn(Optional.of(recoveryCode));
+        when(mfaRecoveryCodeRepository.findByUserIdAndCodeHash(userId, "hash-code")).thenReturn(Optional.of(recoveryCode));
 
-        assertDoesNotThrow(() -> mfaService.verifyMfaCodeOrRecoveryCode(user, "  RECOVERYCODE  "));
+        boolean verified = mfaService.verifyTotpOrRecoveryCode(user, "recoverycode");
+
+        assertTrue(verified);
         assertNotNull(recoveryCode.getUsedAt());
         verify(mfaRecoveryCodeRepository).save(recoveryCode);
     }
 
     @Test
-    void verifyMfaCodeOrRecoveryCodeInvalidCodeThrowsUnauthorized() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
-        user.setMfaEnabled(true);
+    void verifyTotpOrRecoveryCodeAlreadyUsedRecoveryCodeFails() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
+        user.setMfaSecretEnc(null);
 
-        when(cryptoService.sha256Hex("invalid")).thenReturn("invalid-hash");
-        when(mfaRecoveryCodeRepository.findByUserIdAndCodeHash(userId, "invalid-hash"))
-                .thenReturn(Optional.empty());
+        when(cryptoService.sha256Hex("recoverycode")).thenReturn("hash-code");
 
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.verifyMfaCodeOrRecoveryCode(user, "invalid"));
-        assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
+        MfaRecoveryCode recoveryCode = new MfaRecoveryCode(UUID.randomUUID(), user, "hash-code");
+        recoveryCode.setUsedAt(Instant.now());
+
+        when(mfaRecoveryCodeRepository.findByUserIdAndCodeHash(userId, "hash-code")).thenReturn(Optional.of(recoveryCode));
+
+        boolean verified = mfaService.verifyTotpOrRecoveryCode(user, "recoverycode");
+
+        assertFalse(verified);
+        verify(mfaRecoveryCodeRepository, never()).save(recoveryCode);
+    }
+
+    @Test
+    void verifyTotpOrRecoveryCodeBlankOrNullCodeReturnsFalse() {
+        UUID userId = UUID.randomUUID();
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
+
+        assertFalse(mfaService.verifyTotpOrRecoveryCode(user, null));
+        assertFalse(mfaService.verifyTotpOrRecoveryCode(user, "   "));
+    }
+
+    @Test
+    void createMfaChallengeSuccess() {
+        UUID userId = UUID.randomUUID();
+        when(cryptoService.generateRandomBase64Url(32)).thenReturn("random-mfa-token");
+        when(cryptoService.sha256Hex("random-mfa-token")).thenReturn("token-hash");
+
+        String token = mfaService.createMfaChallenge(userId);
+
+        assertEquals("random-mfa-token", token);
+        verify(redisService).set(eq("mfa:token-hash"), eq(userId.toString()), eq(Duration.ofMinutes(5)));
+    }
+
+    @Test
+    void validateAndConsumeMfaChallengeSuccess() {
+        UUID userId = UUID.randomUUID();
+        String mfaToken = "valid-token";
+        String tokenHash = "valid-hash";
+
+        when(cryptoService.sha256Hex(mfaToken)).thenReturn(tokenHash);
+        when(redisService.hasKey("mfa:" + tokenHash)).thenReturn(true);
+        when(redisService.incrementAndExpire("mfa:attempts:" + tokenHash, Duration.ofMinutes(5))).thenReturn(1L);
+        when(redisService.get("mfa:" + tokenHash)).thenReturn(userId.toString());
+
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
+        user.setMfaSecretEnc("encrypted-secret");
+        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
+        when(totpService.getMatchingStep("encrypted-secret", "123456")).thenReturn(500L);
+
+        UUID resultUserId = mfaService.validateAndConsumeMfaChallenge(mfaToken, "123456");
+
+        assertEquals(userId, resultUserId);
+        verify(redisService).delete("mfa:" + tokenHash);
+        verify(redisService).delete("mfa:attempts:" + tokenHash);
+    }
+
+    @Test
+    void validateAndConsumeMfaChallengeNullOrBlankTokenThrowsException() {
+        MfaService.MfaException ex1 = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge(null, "123456"));
+        assertEquals("INVALID_MFA_CODE", ex1.getCode());
+
+        MfaService.MfaException ex2 = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge("   ", "123456"));
+        assertEquals("INVALID_MFA_CODE", ex2.getCode());
+    }
+
+    @Test
+    void validateAndConsumeMfaChallengeExpiredOrMissingKeyThrowsException() {
+        String mfaToken = "expired-token";
+        String tokenHash = "expired-hash";
+
+        when(cryptoService.sha256Hex(mfaToken)).thenReturn(tokenHash);
+        when(redisService.hasKey("mfa:" + tokenHash)).thenReturn(false);
+
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge(mfaToken, "123456"));
+        assertEquals("MFA session expired or invalid", ex.getMessage());
         assertEquals("INVALID_MFA_CODE", ex.getCode());
     }
 
     @Test
-    void disableSuccess() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
-        user.setMfaEnabled(true);
-        user.setMfaSecretEnc("ENC");
-        user.setMfaLastStep(10L);
+    void validateAndConsumeMfaChallengeRateLimitedThrowsException() {
+        String mfaToken = "spam-token";
+        String tokenHash = "spam-hash";
 
-        org.springframework.security.crypto.argon2.Argon2PasswordEncoder encoder =
-                org.springframework.security.crypto.argon2.Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8();
-        user.setPasswordHash(encoder.encode("Password123!"));
+        when(cryptoService.sha256Hex(mfaToken)).thenReturn(tokenHash);
+        when(redisService.hasKey("mfa:" + tokenHash)).thenReturn(true);
+        when(redisService.incrementAndExpire("mfa:attempts:" + tokenHash, Duration.ofMinutes(5))).thenReturn(6L);
 
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-        when(totpService.verifyTotp("ENC", "123456", 10L)).thenReturn(true);
-        when(totpService.getCurrentStep()).thenReturn(11L);
-
-        assertDoesNotThrow(() -> mfaService.disable(userId, "Password123!", "123456"));
-
-        assertFalse(user.isMfaEnabled());
-        assertNull(user.getMfaSecretEnc());
-        assertNull(user.getMfaLastStep());
-        verify(userRepository, atLeast(1)).save(user);
-        verify(mfaRecoveryCodeRepository).deleteAllByUserId(userId);
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge(mfaToken, "123456"));
+        assertEquals("Too many failed MFA attempts", ex.getMessage());
+        assertEquals("RATE_LIMITED", ex.getCode());
+        verify(redisService).delete("mfa:" + tokenHash);
+        verify(redisService).delete("mfa:attempts:" + tokenHash);
     }
 
     @Test
-    void disableUserNotFoundThrowsNotFound() {
+    void validateAndConsumeMfaChallengeUserIdNullInRedisThrowsException() {
+        String mfaToken = "token";
+        String tokenHash = "hash";
+
+        when(cryptoService.sha256Hex(mfaToken)).thenReturn(tokenHash);
+        when(redisService.hasKey("mfa:" + tokenHash)).thenReturn(true);
+        when(redisService.incrementAndExpire("mfa:attempts:" + tokenHash, Duration.ofMinutes(5))).thenReturn(1L);
+        when(redisService.get("mfa:" + tokenHash)).thenReturn(null);
+
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge(mfaToken, "123456"));
+        assertEquals("MFA session expired or invalid", ex.getMessage());
+        assertEquals("INVALID_MFA_CODE", ex.getCode());
+    }
+
+    @Test
+    void validateAndConsumeMfaChallengeUserNotFoundThrowsException() {
+        UUID userId = UUID.randomUUID();
+        String mfaToken = "token";
+        String tokenHash = "hash";
+
+        when(cryptoService.sha256Hex(mfaToken)).thenReturn(tokenHash);
+        when(redisService.hasKey("mfa:" + tokenHash)).thenReturn(true);
+        when(redisService.incrementAndExpire("mfa:attempts:" + tokenHash, Duration.ofMinutes(5))).thenReturn(1L);
+        when(redisService.get("mfa:" + tokenHash)).thenReturn(userId.toString());
         when(userRepository.findById(userId)).thenReturn(Optional.empty());
 
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.disable(userId, "pass", "123456"));
-        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
-        assertEquals("USER_NOT_FOUND", ex.getCode());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge(mfaToken, "123456"));
+        assertEquals("User not found", ex.getMessage());
+        assertEquals("INVALID_MFA_CODE", ex.getCode());
     }
 
     @Test
-    void disableMfaNotEnabledThrowsBadRequest() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
-        user.setMfaEnabled(false);
+    void validateAndConsumeMfaChallengeInvalidCodeThrowsException() {
+        UUID userId = UUID.randomUUID();
+        String mfaToken = "token";
+        String tokenHash = "hash";
 
+        when(cryptoService.sha256Hex(mfaToken)).thenReturn(tokenHash);
+        when(redisService.hasKey("mfa:" + tokenHash)).thenReturn(true);
+        when(redisService.incrementAndExpire("mfa:attempts:" + tokenHash, Duration.ofMinutes(5))).thenReturn(1L);
+        when(redisService.get("mfa:" + tokenHash)).thenReturn(userId.toString());
+
+        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, Instant.now(), Instant.now(), Instant.now());
         when(userRepository.findById(userId)).thenReturn(Optional.of(user));
 
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.disable(userId, "pass", "123456"));
-        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
-        assertEquals("MFA_NOT_ENABLED", ex.getCode());
-    }
+        lenient().when(totpService.getMatchingStep(any(), eq("wrong"))).thenReturn(null);
+        when(cryptoService.sha256Hex("wrong")).thenReturn("hash-wrong");
+        when(mfaRecoveryCodeRepository.findByUserIdAndCodeHash(userId, "hash-wrong")).thenReturn(Optional.empty());
 
-    @Test
-    void disableInvalidPasswordThrowsUnauthorized() {
-        User user = new User(userId, "test@example.com", "hash", "Name", Enums.UserStatus.ACTIVE, fixedInstant, fixedInstant, fixedInstant);
-        user.setMfaEnabled(true);
-
-        org.springframework.security.crypto.argon2.Argon2PasswordEncoder encoder =
-                org.springframework.security.crypto.argon2.Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8();
-        user.setPasswordHash(encoder.encode("CorrectPassword!"));
-
-        when(userRepository.findById(userId)).thenReturn(Optional.of(user));
-
-        ApiException ex = assertThrows(ApiException.class, () -> mfaService.disable(userId, "WrongPassword!", "123456"));
-        assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
-        assertEquals("INVALID_CREDENTIALS", ex.getCode());
+        MfaService.MfaException ex = assertThrows(MfaService.MfaException.class, 
+                () -> mfaService.validateAndConsumeMfaChallenge(mfaToken, "wrong"));
+        assertEquals("Invalid MFA code", ex.getMessage());
+        assertEquals("INVALID_MFA_CODE", ex.getCode());
     }
 }
